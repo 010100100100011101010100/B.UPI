@@ -1,0 +1,9 @@
+1) Near Instant Settlement - Custodial Wallet mgmt
+2) UPI integration (UPI Payment initiation API - Razorpay)
+3) Daily limit for fraud and AML protection
+4) Simple Scan and passcode flow (UPI UX)
+5) Low commission and Indian Government Regulated
+6) Sharing transaction records with the government of India for a user (Transparency)
+7) Internal Accounting instead instead of onchain accounting (Best Settlement UX)
+8) All transaction logs 
+9) Future - Multi Token Support , In-App transactions between two users

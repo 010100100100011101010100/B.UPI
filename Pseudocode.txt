@@ -1,0 +1,599 @@
+// B.UPI Complete Application Flow - From Authentication to First Transaction
+
+// ================================
+// 1. USER REGISTRATION & AUTHENTICATION
+// ================================
+
+FUNCTION registerUser(phoneNumber, email) {
+    // Send OTP for phone verification
+    otpService.sendOTP(phoneNumber)
+    
+    // Verify OTP
+    IF otpService.verifyOTP(phoneNumber, enteredOTP) {
+        // Create user account
+        user = {
+            id: generateUUID(),
+            phoneNumber: phoneNumber,
+            email: email,
+            kycStatus: "PENDING",
+            walletStatus: "INACTIVE",
+            createdAt: getCurrentTimestamp()
+        }
+        
+        database.saveUser(user)
+        RETURN user
+    } ELSE {
+        THROW "Invalid OTP"
+    }
+}
+
+FUNCTION loginUser(phoneNumber) {
+    // Send login OTP
+    otpService.sendOTP(phoneNumber)
+    
+    IF otpService.verifyOTP(phoneNumber, enteredOTP) {
+        user = database.getUserByPhone(phoneNumber)
+        session = createSession(user.id)
+        RETURN { user, sessionToken: session.token }
+    } ELSE {
+        THROW "Authentication failed"
+    }
+}
+
+// ================================
+// 2. KYC PROCESS
+// ================================
+
+FUNCTION initiateKYC(userId) {
+    user = database.getUser(userId)
+    
+    IF user.kycStatus != "PENDING" {
+        THROW "KYC already completed or in progress"
+    }
+    
+    // Collect KYC documents
+    kycData = {
+        userId: userId,
+        aadhaarNumber: getUserInput("Enter Aadhaar Number"),
+        panNumber: getUserInput("Enter PAN Number"),
+        fullName: getUserInput("Enter Full Name"),
+        dateOfBirth: getUserInput("Enter Date of Birth"),
+        address: getUserInput("Enter Address"),
+        aadhaarPhoto: captureDocument("Upload Aadhaar"),
+        panPhoto: captureDocument("Upload PAN"),
+        selfiePhoto: captureSelfie("Take Selfie with your birthdate written on a clear piece of paper"),
+        status: "SUBMITTED"
+    }
+    
+    // Submit to KYC service (via Banking API or third-party)
+    kycResponse = kycService.submitKYC(kycData)
+    
+    database.updateUser(userId, {
+        kycStatus: "IN_PROGRESS",
+        kycRequestId: kycResponse.requestId
+    })
+    
+    RETURN kycResponse.requestId
+}
+
+FUNCTION checkKYCStatus(userId) {
+    user = database.getUser(userId)
+    
+    IF user.kycRequestId {
+        status = kycService.getKYCStatus(user.kycRequestId)
+        
+        IF status == "APPROVED" {
+            database.updateUser(userId, {
+                kycStatus: "APPROVED",
+                walletStatus: "ACTIVE"
+            })
+            
+            // Create BTC wallet for user
+            createUserBTCWallet(userId)
+        }
+        
+        RETURN status
+    }
+    
+    RETURN "NOT_INITIATED"
+}
+
+// ================================
+// 3. BTC WALLET CREATION & MANAGEMENT
+// ================================
+
+FUNCTION createUserBTCWallet(userId) {
+    // Generate new BTC wallet for user
+    walletData = btcWalletService.generateWallet()
+    
+    userWallet = {
+        userId: userId,
+        walletAddress: walletData.address,
+        privateKey: encrypt(walletData.privateKey), // Encrypt before storing
+        balance: 0,
+        createdAt: getCurrentTimestamp()
+    }
+    
+    database.saveUserWallet(userWallet)
+    RETURN walletData.address
+}
+
+FUNCTION getUserBTCBalance(userId) {
+    userWallet = database.getUserWallet(userId)
+    
+    // Check balance on blockchain
+    balance = btcWalletService.getBalance(userWallet.walletAddress)
+    
+    // Update local balance
+    database.updateWalletBalance(userId, balance)
+    
+    RETURN balance
+}
+
+FUNCTION depositBTC(userId, amount) {
+    userWallet = database.getUserWallet(userId)
+    
+    // User sends BTC to their wallet address
+    // This is handled externally by user's BTC wallet app
+    // We just monitor for incoming transactions
+    
+    monitorIncomingBTC(userWallet.walletAddress, userId)
+    
+    RETURN userWallet.walletAddress // Return address for user to send BTC to
+}
+
+// ================================
+// 4. TRANSACTION FLOW - PAYMENT PROCESS
+// ================================
+
+FUNCTION scanVendorQR() {
+    // Use Android Camera + ML Kit (no API needed)
+    qrData = cameraService.scanQR()
+    
+    // Parse UPI QR locally
+    IF qrData.startsWith("upi://pay?") {
+        upiData = parseUPIString(qrData)
+        RETURN {
+            vendorUPI: upiData.pa,
+            vendorName: upiData.pn,
+            prefilledAmount: upiData.am OR null
+        }
+    } ELSE {
+        THROW "Invalid UPI QR Code"
+    }
+}
+
+FUNCTION parseUPIString(qrData) {
+    // Parse UPI URI locally (no API needed)
+    uri = parseURI(qrData)
+    RETURN {
+        pa: uri.getQueryParameter("pa"),    // Vendor UPI ID
+        pn: uri.getQueryParameter("pn"),    // Vendor Name
+        am: uri.getQueryParameter("am"),    // Amount (if preset)
+        cu: uri.getQueryParameter("cu"),    // Currency
+        tn: uri.getQueryParameter("tn")     // Transaction Note
+    }
+}
+
+FUNCTION initiatePayment(userId, vendorUPI, amountINR) {
+    // Validate user and transaction
+    user = database.getUser(userId)
+    
+    IF user.kycStatus != "APPROVED" {
+        THROW "KYC not completed"
+    }
+    
+    IF user.walletStatus != "ACTIVE" {
+        THROW "Wallet not active"
+    }
+    
+    // Check daily limits
+    todaysTransactions = database.getTodaysTransactions(userId)
+    IF todaysTransactions.total + amountINR > DAILY_LIMIT {
+        THROW "Daily limit exceeded"
+    }
+    
+    // Get current BTC price and calculate equivalent
+    btcPrice = cryptoExchange.getCurrentPrice("BTC", "INR")
+    commission = calculateCommission(amountINR)
+    btcRequired = (amountINR + commission) / btcPrice
+    
+    // Check user's BTC balance
+    userBalance = getUserBTCBalance(userId)
+    
+    IF userBalance < btcRequired {
+        THROW "Insufficient BTC balance"
+    }
+    
+    // Show confirmation screen
+    confirmationData = {
+        vendorUPI: vendorUPI,
+        amountINR: amountINR,
+        btcEquivalent: btcRequired,
+        commission: commission,
+        btcRate: btcPrice
+    }
+    
+    RETURN confirmationData
+}
+
+FUNCTION executePayment(userId, vendorUPI, amountINR, passcode) {
+    // Verify 4-digit passcode
+    user = database.getUser(userId)
+    
+    IF !verifyPasscode(user.passcodeHash, passcode) {
+        THROW "Invalid passcode"
+    }
+    
+    // Create transaction record
+    transaction = {
+        id: generateUUID(),
+        userId: userId,
+        vendorUPI: vendorUPI,
+        amountINR: amountINR,
+        status: "PROCESSING",
+        createdAt: getCurrentTimestamp()
+    }
+    
+    database.saveTransaction(transaction)
+    
+    // Step 1: Move BTC from user wallet to pool wallet
+    TRY {
+        btcTransferResult = moveBTCToPool(userId, transaction.btcRequired)
+        
+        IF btcTransferResult.success {
+            database.updateTransaction(transaction.id, {
+                status: "BTC_TRANSFERRED",
+                btcTransactionHash: btcTransferResult.txHash
+            })
+            
+            // Step 2: Wait for BTC confirmation and initiate UPI payout
+            waitForBTCConfirmationAndPayout(transaction.id, vendorUPI, amountINR)
+            
+        } ELSE {
+            database.updateTransaction(transaction.id, { status: "FAILED" })
+            THROW "BTC transfer failed"
+        }
+        
+    } CATCH error {
+        database.updateTransaction(transaction.id, { 
+            status: "FAILED", 
+            errorMessage: error.message 
+        })
+        THROW error
+    }
+    
+    RETURN transaction.id
+}
+
+// ================================
+// 5. BTC TO UPI CONVERSION PROCESS
+// ================================
+
+FUNCTION moveBTCToPool(userId, btcAmount) {
+    userWallet = database.getUserWallet(userId)
+    poolWallet = database.getPoolWallet()
+    
+    // Transfer BTC from user wallet to pool wallet
+    transferResult = btcWalletService.transfer(
+        fromAddress: userWallet.walletAddress,
+        toAddress: poolWallet.walletAddress,
+        amount: btcAmount,
+        privateKey: decrypt(userWallet.privateKey)
+    )
+    
+    RETURN {
+        success: transferResult.success,
+        txHash: transferResult.transactionHash,
+        confirmations: 0
+    }
+}
+
+FUNCTION waitForBTCConfirmationAndPayout(transactionId, vendorUPI, amountINR) {
+    // This runs asynchronously
+    ASYNC FUNCTION confirmationHandler() {
+        transaction = database.getTransaction(transactionId)
+        
+        // Poll for BTC confirmations
+        WHILE transaction.btcConfirmations < REQUIRED_CONFIRMATIONS {
+            confirmations = btcWalletService.getConfirmations(transaction.btcTransactionHash)
+            
+            database.updateTransaction(transactionId, {
+                btcConfirmations: confirmations
+            })
+            
+            IF confirmations >= REQUIRED_CONFIRMATIONS {
+                BREAK
+            }
+            
+            SLEEP(30) // Wait 30 seconds before next check
+        }
+        
+        // BTC confirmed, now initiate UPI payout
+        TRY {
+            payoutResult = initiateUPIPayout(vendorUPI, amountINR, transactionId)
+            
+            database.updateTransaction(transactionId, {
+                status: "UPI_INITIATED",
+                payoutId: payoutResult.payoutId
+            })
+            
+            // Send success notification to user
+            notificationService.sendSuccess(transaction.userId, transactionId)
+            
+        } CATCH payoutError {
+            // BTC confirmed but UPI failed - need manual intervention
+            database.updateTransaction(transactionId, {
+                status: "UPI_FAILED",
+                errorMessage: payoutError.message
+            })
+            
+            // Alert admin and user
+            alertService.notifyAdmin("UPI payout failed for transaction: " + transactionId)
+            notificationService.sendError(transaction.userId, "Payment processing failed")
+        }
+    }
+    
+    // Start the async confirmation process
+    confirmationHandler()
+}
+
+// ================================
+// 6. UPI PAYOUT EXECUTION
+// ================================
+
+FUNCTION initiateUPIPayout(vendorUPI, amountINR, transactionId) {
+    // Validate vendor UPI (optional but recommended)
+    IF !validateVPA(vendorUPI) {
+        THROW "Invalid vendor UPI ID"
+    }
+    
+    // Prepare payout request
+    payoutRequest = {
+        account_number: BUPI_BANK_ACCOUNT,
+        fund_account: {
+            account_type: "vpa",
+            vpa: {
+                address: vendorUPI
+            }
+        },
+        amount: amountINR * 100, // Amount in paise
+        currency: "INR",
+        mode: "UPI",
+        purpose: "payment",
+        reference_id: transactionId,
+        narration: "B.UPI Payment"
+    }
+    
+    // Call Razorpay Payout API
+    payoutResponse = razorpayPayouts.createPayout(payoutRequest)
+    
+    RETURN {
+        payoutId: payoutResponse.id,
+        status: payoutResponse.status
+    }
+}
+
+FUNCTION handlePayoutWebhook(webhookData) {
+    // Razorpay sends webhook when payout status changes
+    transactionId = webhookData.reference_id
+    payoutStatus = webhookData.status
+    
+    SWITCH payoutStatus {
+        CASE "processed":
+            database.updateTransaction(transactionId, {
+                status: "COMPLETED",
+                completedAt: getCurrentTimestamp()
+            })
+            notificationService.sendSuccess(transaction.userId, "Payment successful!")
+            
+        CASE "failed":
+            database.updateTransaction(transactionId, {
+                status: "FAILED",
+                errorMessage: webhookData.failure_reason
+            })
+            notificationService.sendError(transaction.userId, "Payment failed")
+            
+        CASE "reversed":
+            database.updateTransaction(transactionId, {
+                status: "REVERSED"
+            })
+            // Return BTC to user (manual process initially)
+    }
+}
+
+// ================================
+// 7. SUPPORTING FUNCTIONS
+// ================================
+
+FUNCTION validateVPA(vpaAddress) {
+    // Optional: Use banking API to validate VPA
+    TRY {
+        validation = bankingAPI.validateVPA(vpaAddress)
+        RETURN validation.isValid
+    } CATCH {
+        RETURN true // Proceed if validation service is down
+    }
+}
+
+FUNCTION calculateCommission(amountINR) {
+    // Your commission structure
+    baseCommission = amountINR * 0.01 // 1%
+    fixedFee = 2 // ₹2 fixed fee
+    
+    RETURN baseCommission + fixedFee
+}
+
+FUNCTION verifyPasscode(storedHash, enteredPasscode) {
+    enteredHash = hashFunction(enteredPasscode)
+    RETURN enteredHash == storedHash
+}
+
+FUNCTION checkDailyLimits(userId, newAmount) {
+    today = getCurrentDate()
+    todaysTransactions = database.getTransactionsByDate(userId, today)
+    
+    totalToday = SUM(todaysTransactions.amount)
+    
+    RETURN (totalToday + newAmount) <= DAILY_LIMIT
+}
+
+// ================================
+// 8. MAIN APPLICATION FLOW
+// ================================
+
+FUNCTION main() {
+    // App Launch
+    IF !isUserLoggedIn() {
+        showLoginScreen()
+        loginUser(phoneNumber)
+    }
+    
+    user = getCurrentUser()
+    
+    // Check KYC status
+    SWITCH user.kycStatus {
+        CASE "PENDING":
+            showKYCScreen()
+            initiateKYC(user.id)
+            
+        CASE "IN_PROGRESS":
+            showKYCPendingScreen()
+            checkKYCStatus(user.id)
+            
+        CASE "APPROVED":
+            showMainDashboard()
+            
+        CASE "REJECTED":
+            showKYCRejectedScreen()
+            RETURN
+    }
+    
+    // Main Dashboard
+    WHILE user.kycStatus == "APPROVED" {
+        userAction = showDashboard({
+            btcBalance: getUserBTCBalance(user.id),
+            recentTransactions: getRecentTransactions(user.id),
+            dailyUsageLimit: getDailyUsage(user.id)
+        })
+        
+        SWITCH userAction {
+            CASE "SCAN_QR":
+                handlePaymentFlow(user.id)
+                
+            CASE "DEPOSIT_BTC":
+                handleBTCDeposit(user.id)
+                
+            CASE "VIEW_TRANSACTIONS":
+                showTransactionHistory(user.id)
+        }
+    }
+}
+
+// ================================
+// 9. COMPLETE PAYMENT FLOW
+// ================================
+
+FUNCTION handlePaymentFlow(userId) {
+    TRY {
+        // Step 1: Scan QR
+        vendorData = scanVendorQR()
+        
+        // Step 2: Enter amount
+        amountINR = getUserInput("Enter amount in INR")
+        
+        // Step 3: Show payment confirmation
+        paymentData = initiatePayment(userId, vendorData.vendorUPI, amountINR)
+        
+        confirmed = showConfirmationScreen({
+            vendorName: vendorData.vendorName,
+            vendorUPI: vendorData.vendorUPI,
+            amountINR: amountINR,
+            btcEquivalent: paymentData.btcEquivalent,
+            commission: paymentData.commission,
+            totalBTC: paymentData.btcRequired
+        })
+        
+        IF confirmed {
+            // Step 4: Get passcode
+            passcode = getUserInput("Enter 4-digit passcode", type: "password")
+            
+            // Step 5: Execute payment
+            transactionId = executePayment(userId, vendorData.vendorUPI, amountINR, passcode)
+            
+            // Step 6: Show processing screen
+            showProcessingScreen(transactionId)
+            
+            // Payment continues asynchronously via waitForBTCConfirmationAndPayout()
+        }
+        
+    } CATCH error {
+        showErrorMessage(error.message)
+    }
+}
+
+FUNCTION handleBTCDeposit(userId) {
+    userWallet = database.getUserWallet(userId)
+    
+    showDepositScreen({
+        walletAddress: userWallet.walletAddress,
+        qrCode: generateQRCode(userWallet.walletAddress),
+        instructions: "Send BTC to this address"
+    })
+    
+    // Monitor for incoming BTC
+    monitorIncomingBTC(userWallet.walletAddress, userId)
+}
+
+FUNCTION monitorIncomingBTC(walletAddress, userId) {
+    // Background service to monitor blockchain
+    ASYNC FUNCTION monitor() {
+        WHILE true {
+            newBalance = btcWalletService.getBalance(walletAddress)
+            currentBalance = database.getUserWallet(userId).balance
+            
+            IF newBalance > currentBalance {
+                // BTC received
+                database.updateWalletBalance(userId, newBalance)
+                notificationService.sendBTCReceived(userId, newBalance - currentBalance)
+            }
+            
+            SLEEP(60) // Check every minute
+        }
+    }
+    
+    monitor()
+}
+
+// ================================
+// 10. NOTIFICATION & ERROR HANDLING
+// ================================
+
+FUNCTION notificationService.sendSuccess(userId, message) {
+    // Send push notification and in-app notification
+    pushNotification.send(userId, message)
+    database.saveNotification(userId, message, "SUCCESS")
+}
+
+FUNCTION notificationService.sendError(userId, message) {
+    pushNotification.send(userId, message)
+    database.saveNotification(userId, message, "ERROR")
+}
+
+FUNCTION alertService.notifyAdmin(message) {
+    // Alert system administrators
+    adminAlert.send(message)
+    log.error(message)
+}
+
+// ================================
+// 11. CONFIGURATION CONSTANTS
+// ================================
+
+CONSTANTS {
+    DAILY_LIMIT = 5000, // 5k INR
+    REQUIRED_CONFIRMATIONS = 1, // BTC confirmations needed
+    COMMISSION_RATE = 0.03, // 3% commission
+    FIXED_FEE = 5, // ₹5 fixed fee
+    SESSION_TIMEOUT = 300 // 5 minutes
+}

@@ -1,0 +1,241 @@
+// B.UPI – Hackathon Demo Prototype (Single User)
+// Scope: QR scan → INR amount → open UPI app (your personal account pays) → deduct BTC from DB
+// Also: Cash-out to BTC address (simulated), and a simple transactions list.
+
+// ================================
+// 0. CONSTANTS & IN-MEMORY "DB"
+// ================================
+CONST SATS_PER_BTC = 100_000_000
+
+GLOBAL DB = {
+  demoUser: {
+    id: "DEMO",
+    btcBalanceSats: 8_000_000,        // e.g., 0.08 BTC starting balance; tweak for demo
+  },
+  config: {
+    btcInrRate: 5_500_000,            // INR per 1 BTC (editable in-app)
+    appName: "B.UPI Demo"
+  },
+  transactions: []                    // append-only list
+}
+
+// Helpers
+FUNCTION nowISO() -> String
+FUNCTION uuid() -> String
+FUNCTION saveDB() { /* persist to local file/shared-prefs */ }
+FUNCTION loadDB() { /* restore DB or use defaults above */ }
+
+// ================================
+// 1. UPI QR SCAN & PARSE
+// ================================
+FUNCTION scanVendorQR() -> { vpa, name, presetAmountINR? } {
+  qr = camera.scanOnce()
+  IF !qr || !qr.startsWith("upi://pay?") THEN THROW "Invalid UPI QR"
+  return parseUPIString(qr)
+}
+
+FUNCTION parseUPIString(qr) -> { vpa, name, presetAmountINR? } {
+  uri = parseURI(qr)
+  return {
+    vpa:  uri.query["pa"],         // vendor UPI ID
+    name: uri.query["pn"] OR "Vendor",
+    presetAmountINR: toNumber(uri.query["am"]) OR null
+  }
+}
+
+// ================================
+// 2. RATE & CONVERSIONS
+// ================================
+FUNCTION setRateINRPerBTC(newRateINR) {
+  DB.config.btcInrRate = round(newRateINR)
+  saveDB()
+}
+
+FUNCTION btcSatsRequired(amountINR) -> Integer {
+  rate = DB.config.btcInrRate        // INR per BTC
+  // sats = ceil(INR * (sats/BTC) / (INR/BTC))
+  return ceil(amountINR * SATS_PER_BTC / rate)
+}
+
+// ================================
+// 3. UPI INTENT (YOUR PERSONAL ACCOUNT PAYS)
+// ================================
+FUNCTION openUPIIntent(vpa, name, amountINR, note) -> "SUCCESS" | "FAIL" | "UNKNOWN" {
+  // Create UPI deep link. Most UPI apps accept these params.
+  url = "upi://pay?pa=" + encode(vpa) +
+        "&pn=" + encode(name) +
+        "&am=" + encode(formatINR(amountINR)) +
+        "&tn=" + encode(note) +
+        "&cu=INR"
+  // Launch chooser; wait for result if platform supports it.
+  result = system.openUriAndWait(url)   // returns status if supported; else null
+  IF result.status == "SUCCESS" THEN return "SUCCESS"
+  IF result.status == "FAILURE" THEN return "FAIL"
+  return "UNKNOWN"
+}
+
+// ================================
+// 4. TRANSACTION RECORDING
+// ================================
+FUNCTION recordTx(data) {
+  tx = {
+    id: uuid(),
+    type: data.type,                        // "PAY_VENDOR" | "CASH_OUT"
+    inrAmount: data.inrAmount OR 0,         // rupees (for vendor pay)
+    btcSats: data.btcSats,                  // positive sats deducted from user
+    rateInrPerBtc: DB.config.btcInrRate,
+    vpa: data.vpa OR null,
+    vendorName: data.vendorName OR null,
+    btcAddress: data.btcAddress OR null,
+    note: data.note OR "",
+    status: data.status,                    // "COMPLETED" | "PENDING" | "CANCELLED"
+    createdAt: nowISO()
+  }
+  DB.transactions.push(tx)
+  saveDB()
+  return tx.id
+}
+
+// ================================
+// 5. PAY FLOW (SCAN → ENTER INR → PAY VIA UPI APP → DEDUCT BTC)
+// ================================
+FUNCTION payVendorFlow() {
+  TRY {
+    vendor = scanVendorQR()                 // { vpa, name, presetAmountINR? }
+    amountINR = vendor.presetAmountINR OR promptNumber("Enter amount (INR):")
+    IF amountINR <= 0 THEN THROW "Amount must be > 0"
+
+    satsNeeded = btcSatsRequired(amountINR)
+    IF DB.demoUser.btcBalanceSats < satsNeeded THEN {
+      alert("Insufficient BTC balance for this demo.")
+      return
+    }
+
+    // Confirm screen
+    confirmed = confirmDialog({
+      title: "Confirm Payment",
+      lines: [
+        "To: " + vendor.name + " (" + vendor.vpa + ")",
+        "Amount: ₹" + amountINR,
+        "Rate: ₹" + DB.config.btcInrRate + " / BTC",
+        "BTC to deduct: " + satsNeeded + " sats (" + formatBTC(satsNeeded) + " BTC)"
+      ]
+    })
+    IF !confirmed THEN return
+
+    status = openUPIIntent(vendor.vpa, vendor.name, amountINR, "B.UPI Demo Payment")
+
+    // If we can't reliably read status from the UPI app, ask the user.
+    IF status == "UNKNOWN" THEN {
+      status = yesNo("Did the UPI payment complete successfully?") ? "SUCCESS" : "FAIL"
+    }
+
+    IF status == "SUCCESS" THEN {
+      // Deduct BTC and record completed tx
+      DB.demoUser.btcBalanceSats -= satsNeeded
+      recordTx({
+        type: "PAY_VENDOR",
+        inrAmount: amountINR,
+        btcSats: satsNeeded,
+        vpa: vendor.vpa,
+        vendorName: vendor.name,
+        status: "COMPLETED",
+        note: "UPI paid via your personal account"
+      })
+      saveDB()
+      toast("Paid. BTC deducted: " + formatBTC(satsNeeded) + " BTC.")
+    } ELSE {
+      recordTx({
+        type: "PAY_VENDOR",
+        inrAmount: amountINR,
+        btcSats: 0,
+        vpa: vendor.vpa,
+        vendorName: vendor.name,
+        status: "CANCELLED",
+        note: "User cancelled / failed in UPI app"
+      })
+      toast("Payment not completed. No BTC deducted.")
+    }
+  } CATCH e {
+    alert(e)
+  }
+}
+
+// ================================
+// 6. CASH-OUT FLOW (SIMULATED SEND FROM DEMO BALANCE)
+// ================================
+FUNCTION cashOutFlow() {
+  addr = promptText("Enter your BTC address:")
+  amountBTC = promptNumber("Enter amount to withdraw (BTC):")
+  sats = floor(amountBTC * SATS_PER_BTC)
+  IF sats <= 0 THEN { alert("Amount must be > 0"); return }
+  IF DB.demoUser.btcBalanceSats < sats THEN { alert("Insufficient balance"); return }
+
+  // Confirm & simulate "instant send"
+  confirmed = confirmDialog({
+    title: "Confirm Cash-Out",
+    lines: [
+      "To address: " + addr,
+      "Amount: " + formatBTC(sats) + " BTC"
+    ]
+  })
+  IF !confirmed THEN return
+
+  DB.demoUser.btcBalanceSats -= sats
+  recordTx({
+    type: "CASH_OUT",
+    btcSats: sats,
+    btcAddress: addr,
+    status: "COMPLETED",
+    note: "Simulated on-chain send for demo"
+  })
+  saveDB()
+  toast("Cash-out recorded. (Demo simulation)")
+}
+
+// ================================
+// 7. TRANSACTIONS & DASHBOARD
+// ================================
+FUNCTION listRecentTransactions(limit = 20) -> Array<Tx> {
+  return DB.transactions.sortBy(t => t.createdAt DESC).take(limit)
+}
+
+FUNCTION dashboard() {
+  show({
+    header: DB.config.appName,
+    balanceBTC: formatBTC(DB.demoUser.btcBalanceSats) + " BTC",
+    rate: "₹" + DB.config.btcInrRate + " / BTC",
+    actions: [
+      { label: "Scan & Pay (UPI)", onClick: payVendorFlow },
+      { label: "Cash Out (BTC)", onClick: cashOutFlow },
+      { label: "View Transactions", onClick: () => showTxList(listRecentTransactions()) },
+      { label: "Update BTC/INR Rate", onClick: () => {
+          r = promptNumber("Set BTC/INR rate:")
+          IF r > 0 THEN setRateINRPerBTC(r)
+        }
+      }
+    ]
+  })
+}
+
+FUNCTION showTxList(txs) {
+  renderTable(
+    headers: ["Time", "Type", "Details", "INR", "BTC", "Status"],
+    rows: txs.map(tx => [
+      tx.createdAt,
+      tx.type,
+      tx.type == "PAY_VENDOR" ? (tx.vendorName + " (" + tx.vpa + ")") : tx.btcAddress,
+      tx.inrAmount > 0 ? "₹" + tx.inrAmount : "-",
+      tx.btcSats > 0 ? formatBTC(tx.btcSats) + " BTC" : "-",
+      tx.status
+    ])
+  )
+}
+
+// ================================
+// 8. APP ENTRY
+// ================================
+FUNCTION main() {
+  loadDB()
+  dashboard()
+}
